@@ -1,61 +1,26 @@
-"""Word ladders by bidirectional BFS with packed Hamming scores."""
+"""Shortest word ladders by bidirectional BFS with packed match counts."""
 
-import gc
 import os
 
-if __name__ == '__main__':
-    gc.disable()  # The search and its tables contain no reference cycles.
+
+# Encode letters as base-32 digits. Their high bits double as the low
+# bits of the score fields, avoiding a shift for every new letter mask.
+ENCODE = bytes.maketrans(b'abcdefghijklmnopqrstuvwxyz', b'0123456789abcdefghijklmnop')
+UNITS = ((1 << (5 * 500)) - 1) // 31
+REPEATED = [None] * 97 + [UNITS * c for c in range(26)]
+FLAGS = [1 << (5 * i + 8) for i in range(500)]
+ROWS = {}
 
 
-# Within each byte, pair rows i and i+250. Each score starts at the
-# guard bit used in the comparison of a column's three-bit digits.
-BYTE = ((1 << 2000) - 1) // 255
-ONES = BYTE * 17
-LOW_UNITS = BYTE << 3
-HIGH_UNITS = BYTE << 7
-UNITS = LOW_UNITS | HIGH_UNITS
-PLANES = BYTE * 7, BYTE * 112, BYTE * 24, BYTE * 384
-COMPLEMENT = [ONES * (7 - (c & 7)) for c in range(123)]
-ASCII_A = ((1 << 4000) - 1) // 255 * 97
-ROWS = [None] * 2004
-for i in range(500):
-    bit = 8 * i + 6 if i < 250 else 8 * (i - 250) + 10
-    ROWS[bit + 1] = 1 << bit, i
-
-
-# One byte is the sum of letter indices (at most 250). The other is
-# the XOR of tags. Only adjacent words need distinguishable changes.
-MASKS = [[None] * 123 for _ in range(10)]
-BLANK = [None] * 26
-
-
-def change_table():
-    # In GF(256), tag(p,x) = g**(25*p+x) for x in 0..25. For a fixed
-    # positive difference d, the XOR is tag(p,x) * (1 + g**d). The
-    # smaller letter x is at most 24, so all exponents are distinct.
-    # Negative differences use the same XOR with the endpoints reversed.
-    tags = []
-    changes = [[None] * 256 for _ in range(51)]
-    power = 1
-    for row in MASKS:
-        table = bytearray(256)
-        for x in range(97, 123):
-            table[x] = power
-            if x < 122:
-                power = (power << 1) ^ (0x11d if power & 128 else 0)
-        tags.append(bytes(table))
-        for delta in range(1, 26):
-            pos = changes[delta]
-            neg = changes[-delta]
-            for old in range(97, 123 - delta):
-                new = old + delta
-                key = table[old] ^ table[new]
-                pos[key] = row, old, new
-                neg[key] = row, new, old
-    return tags, changes
-
-
-TAGS, CHANGES = change_table()
+def row_table(length):
+    # A frontier uses only the high bit of each field. Index directly by
+    # bit_length() to get both the bit to clear and the slice for its word.
+    stride = length + 1
+    rows = [None] * (FLAGS[-1].bit_length() + 1)
+    rows[9::5] = [(bit, slice(i * stride, i * stride + length))
+                  for i, bit in enumerate(FLAGS)]
+    ROWS[length] = rows
+    return rows
 
 
 def shortest(start, end, block, size):
@@ -63,140 +28,114 @@ def shortest(start, end, block, size):
         return 0
     length = len(start)
     stride = length + 1
-    extra = length == 10
-    if size == 500:
-        units = UNITS
-    elif size <= 250:
-        units = LOW_UNITS >> (8 * (250 - size))
-    else:
-        units = LOW_UNITS | (HIGH_UNITS >> (8 * (500 - size)))
-    full = units << 3
-    # 9 - distance, raised by one at length ten to avoid underflow.
-    s = t = units * (9 + extra - length)
-    masks, blank = MASKS, BLANK
-    tables, changes = TAGS, CHANGES
-    sums = codes = a = b = 0
-    pack = int.from_bytes
-    low, high, lower_tags, upper_tags = PLANES
-    increment, complement = ONES, COMPLEMENT
-    for p, letter in enumerate(end):
-        col = block[p::stride]
-        column = pack(col, 'little')
-        other = start[p]
-        table = tables[p]
-        sums += column
-        codes ^= pack(col.translate(table), 'little')
-        a ^= table[other]
-        b ^= table[letter]
-
-        # Split ASCII into a low digit and one of four groups (12..15).
-        upper = column >> (250 * 8 - 4)
-        digits = (column & low) | (upper & high)
-        tags = (column & lower_tags) | (upper & upper_tags)
-        mid = tags & units
-        top = (tags >> 1) & units
-        both = mid & top
-        row = masks[p]
-        row[97:] = blank
-        row[0] = digits
-        row[12] = units ^ (mid | top)
-        row[13] = mid ^ both
-        row[14] = top ^ both
-        row[15] = both
-
-        # Only a matching low digit gives 7 and carries into the guard.
-        hit = ((digits ^ complement[letter]) + increment) & row[letter >> 3]
-        row[letter] = hit
-        t += hit
-        if other != letter:
-            hit = ((digits ^ complement[other]) + increment) & row[other >> 3]
-            row[other] = hit
-        s += hit
-
-    # Keep all copies of each endpoint out of its own frontier.
-    first = s & full
-    target = t & full
-    if extra:
-        finish = target & (t << 2)
-        last = target & (t << 3)
-        target = last | finish
-        source = first & (s << 2)
-        first &= s << 3
-    else:
-        finish = target & (t << 3)
-        last = target ^ finish
-        source = first & (s << 3)
-        first ^= source
-    if not finish or not first:
+    # A full-length match cannot cross a newline or start within a word.
+    goal = block.find(end) // stride
+    if goal < 0:
         return -1
-    if first & finish:
+    if sum(x != y for x, y in zip(start, end)) == 1:
         return 1
+    source = block.find(start) // stride
+
+    # Scores start at bit 4. Each holds 17 - Hamming distance (7..17),
+    # at most 18 during an update. Bit 8 flags a match for row zero.
+    ones = UNITS >> (5 * (500 - size))
+    high = ones << 4
+    bias = high * (17 - length)
+    full = high << 4
+    left = full ^ FLAGS[source] if source >= 0 else full
+    right = full ^ FLAGS[goal]
+
+    # Reverse columns so row zero occupies the least significant field.
+    columns = [int(block[p - stride::-stride].translate(ENCODE), 32)
+               for p in range(length)]
+    repeated = REPEATED
+    masks = [[None] * 123 for _ in range(length)]
+
+    def initial_score(word):
+        score = bias
+        for p, letter in enumerate(word):
+            mask = masks[p][letter]
+            if mask is None:
+                diff = columns[p] ^ repeated[letter]
+                # Setting bit 4 prevents borrowing. It survives subtraction
+                # iff the low nibble is nonzero. Include the original bit
+                # as well, so a difference of 16 cannot pass as zero.
+                nonzero = ((diff | high) - ones) | diff
+                mask = high ^ (nonzero & high)
+                masks[p][letter] = mask
+            score += mask
+        return score
+
+    # Each frontier groups newly visited words by their parent so the
+    # whole group shares one score. left and right mark unvisited words.
+    score = initial_score(start)
+    first = score & left
+    if not first:
+        return -1
+    left ^= first
+    here = [(start, first, score)]
+    score = initial_score(end)
+    last = score & right
     if not last:
         return -1
     if first & last:
         return 2
-
-    # Subtract ASCII offsets for all rows at once before unpacking.
-    sums -= (ASCII_A >> (8 * (500 - size))) * length
-    words = sums.to_bytes(size, 'little')
-    tags = codes.to_bytes(size, 'little')
-    here = [(sum(start) - 97 * length, a, first, s)]
-    there = [(sum(end) - 97 * length, b, last, t)]
-    left = full ^ first ^ source
-    right = full ^ target
-    rows = ROWS
+    right ^= last
+    there = [(end, last, score)]
     distance = 2
-    following = []
+    rows = ROWS.get(length) or row_table(length)
+    target = full ^ right
+
     while True:
-        # Each group shares a parent score. Prefer fewer such groups.
         if len(here) > len(there):
             here, there = there, here
             left, right = right, left
             target = full ^ right
         single = len(here) == 1
-        for parent, prev, group, base in here:
+        following = []
+        for parent, group, base in here:
             while True:
-                bit, index = rows[group.bit_length()]
-                word = words[index]
-                code = tags[index]
-                row, old, letter = changes[word - parent][code ^ prev]
-                hit = row[letter]
-                if hit is None:
-                    hit = ((row[0] ^ complement[letter]) + increment) & row[letter >> 3]
-                    row[letter] = hit
-
-                # Unvisited words differ from the parent at least twice.
-                # Only a new match can bring one within a single step.
-                score = base + hit
+                bit, span = rows[group.bit_length()]
+                word = block[span]
+                p = 0
+                while word[p] == parent[p]:
+                    p += 1
+                row = masks[p]
+                letter = word[p]
+                add = row[letter]
+                if add is None:
+                    diff = columns[p] ^ repeated[letter]
+                    nonzero = ((diff | high) - ones) | diff
+                    add = high ^ (nonzero & high)
+                    row[letter] = add
+                # Every remaining word differs from the parent at least
+                # twice. Only gaining a match can reveal a new neighbor.
+                score = base + add
                 found = score & left
-                if extra:
-                    found &= score << 3
                 if found:
                     left ^= found
-                    score -= row[old]
-                    if bit == group:
-                        if single:
-                            # A single-word layer can advance in place.
-                            if found & target:
-                                return distance + 1
-                            distance += 1
-                            parent, prev, group, base = word, code, found, score
-                            continue
-                        following.append((word, code, found, score))
-                        break
-                    following.append((word, code, found, score))
-                elif bit == group:
+                    score -= row[parent[p]]
+                    # One word was the entire layer. Its children form one
+                    # group, so we can advance without allocating a new list.
+                    if single and bit == group:
+                        distance += 1
+                        if found & target:
+                            return distance
+                        parent, group, base = word, found, score
+                        continue
+                    following.append((word, found, score))
+                if group == bit:
                     break
                 single = False
                 group ^= bit
         if not following:
             return -1
         distance += 1
-        # The first intersection attains the sum of the two BFS radii.
+        # Before this layer the two BFS balls were disjoint, so every
+        # first intersection has distance equal to the sum of their radii.
         if left | right != full:
             return distance
-        here.clear()
-        here, following = following, here
+        here = following
 
 
 def solve(data):
